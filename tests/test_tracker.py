@@ -134,6 +134,13 @@ class TrackerTest(unittest.TestCase):
         self.store.discard_unsent("2026-10-20", "@Meetings")
         self.assertEqual(at(0), self.tracker.earliest_start(at(11, 5)))
 
+    def test_discarded_time_does_not_count_for_today(self):
+        self.tracker.start(TICKET, at(9))
+        self.tracker.start(MEETING, at(10))
+        self.tracker.pause(at(11))
+        self.store.discard_unsent("2026-10-20", "@Meetings")
+        self.assertEqual(3600, self.tracker.seconds_today(at(12)))
+
     def test_open_seconds(self):
         self.assertEqual(0, self.tracker.open_seconds(at(9)))
         self.tracker.start(TICKET, at(9))

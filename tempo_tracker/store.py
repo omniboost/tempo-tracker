@@ -151,7 +151,8 @@ class Store:
 
     def tracked_seconds(self, day: str) -> int:
         row = self.db.execute(
-            "SELECT COALESCE(SUM(ended_at - started_at), 0) FROM segments WHERE day = ?", (day,)
+            "SELECT COALESCE(SUM(ended_at - started_at), 0) FROM segments WHERE day = ? AND (worklog_id IS NULL OR worklog_id != -1)",
+            (day,),
         ).fetchone()
         return int(row[0])
 

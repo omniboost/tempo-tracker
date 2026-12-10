@@ -130,12 +130,26 @@ class Store:
 
     def segments(self, day: str) -> list[tuple[str, str, float, float]]:
         """All tracked periods of a day (sent or not, except discarded): (key, label, start, end)."""
+        return [segment[:4] for segment in self.segments_with_state(day)]
+
+    def segments_with_state(self, day: str) -> list[tuple[str, str, float, float, bool]]:
+        """Like segments(), with whether the period is sent already: (key, label, start, end, sent)."""
         rows = self.db.execute(
-            "SELECT issue_key, label, started_at, ended_at FROM segments WHERE day = ? AND (worklog_id IS NULL OR worklog_id != -1) "
-            "ORDER BY started_at",
+            "SELECT issue_key, label, started_at, ended_at, worklog_id FROM segments "
+            "WHERE day = ? AND (worklog_id IS NULL OR worklog_id != -1) ORDER BY started_at",
             (day,),
         ).fetchall()
-        return [(r["issue_key"], r["label"], r["started_at"], r["ended_at"]) for r in rows]
+        return [(r["issue_key"], r["label"], r["started_at"], r["ended_at"], r["worklog_id"] is not None) for r in rows]
+
+    def discard_period(self, day: str, issue_key: str, started_at: float, ended_at: float) -> int:
+        """Discards the unsent time of one ticket within [start, end] (removed in the calendar). Returns the number of pieces."""
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE segments SET worklog_id = -1 WHERE day = ? AND issue_key = ? AND worklog_id IS NULL "
+                "AND started_at >= ? AND ended_at <= ?",
+                (day, issue_key, started_at - 0.5, ended_at + 0.5),
+            )
+        return cursor.rowcount
 
     def own_worklog_ids(self) -> set[str]:
         """Tempo-id's van worklogs die deze app zelf heeft verstuurd."""

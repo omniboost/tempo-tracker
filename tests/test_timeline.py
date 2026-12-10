@@ -8,7 +8,7 @@ from tempo_tracker import dialogs
 from tempo_tracker.config import issue_url
 from tempo_tracker.dialogs import _parse_clock
 from tempo_tracker.store import Store
-from tempo_tracker.timeline import TEMPO, TRACKED, Block, entries, free_start, gaps, merge, overlaps, split
+from tempo_tracker.timeline import TEMPO, TRACKED, Block, entries, free_start, gaps, merge, overlaps, snap, split
 
 DAY = "2026-10-19"
 
@@ -33,6 +33,11 @@ class MergeTest(unittest.TestCase):
             Block(at(10), at(11), "IN-1", "IN-1", TEMPO),
         ])
         self.assertEqual(3, len(merged))
+
+    def test_sent_and_unsent_time_of_one_ticket_stay_apart(self):
+        merged = merge([Block(at(9), at(10), "IN-1", "IN-1", TRACKED, sent=True), tracked("IN-1", at(10), at(11))])
+        self.assertEqual([True, False], [b.sent for b in merged])
+        self.assertEqual([False, True], [b.editable for b in merged])
 
 
 class EntriesTest(unittest.TestCase):
@@ -196,6 +201,43 @@ class CalendarClickTest(unittest.TestCase):
         self.view = self.calendar.view
         self.click("@Support Work").assert_called_once_with("company.atlassian.net", "IN-50")
 
+    def test_unsent_time_goes_to_the_overview_when_it_listens(self):
+        self.calendar.on_block = mock.Mock()
+        row = next(r for r in self.view.rows if r[2] and r[2].key == "IN-2")
+        box = self.view.card_rect(row)
+        with mock.patch.object(dialogs, "open_issue") as open_issue:
+            self.view.click_at(NSMakePoint(box.origin.x + 10, box.origin.y + 35))  # the line with the times, not the key
+        open_issue.assert_not_called()
+        block, _ = self.calendar.on_block.call_args.args
+        self.assertEqual("IN-2", block.key)
+
+    def test_the_key_of_unsent_time_opens_jira_directly(self):
+        self.calendar.on_block = mock.Mock()
+        row = next(r for r in self.view.rows if r[2] and r[2].key == "IN-2")
+        key_rect = self.view.block_text(row)[3]
+        with mock.patch.object(dialogs, "open_issue") as open_issue:
+            self.view.click_at(NSMakePoint(key_rect.origin.x + 5, key_rect.origin.y + 5))
+        open_issue.assert_called_once_with("company.atlassian.net", "IN-2")
+        self.calendar.on_block.assert_not_called()
+
+    def test_the_menu_handler_works_while_the_overview_is_modal(self):
+        # AppKit asks this as a BOOL; typed as an object (b'@@:') it reads NO and drops every menu choice.
+        self.assertEqual(b"Z@:", dialogs._BlockMenu.worksWhenModal.signature)
+        self.assertTrue(dialogs._BlockMenu.alloc().init().worksWhenModal())
+
+    def test_sent_time_and_tempo_still_open_in_jira(self):
+        blocks = [Block(at(9), at(10), "IN-1", "IN-1", TRACKED, sent=True), Block(at(10), at(11), "IN-2", "IN-2", TEMPO)]
+        _, self.calendar = dialogs._calendar(DAY, blocks, 600, "company.atlassian.net")
+        self.calendar.on_block = mock.Mock()
+        self.view = self.calendar.view
+        self.click("IN-1").assert_called_once_with("company.atlassian.net", "IN-1")
+        self.click("IN-2").assert_called_once_with("company.atlassian.net", "IN-2")
+        self.calendar.on_block.assert_not_called()
+
+    def test_a_removed_block_leaves_a_gap(self):
+        self.calendar.remove_block(self.view.blocks[1])
+        self.assertEqual([("IN-1", False), (None, True)], [(r[2].key if r[2] else None, r[2] is None) for r in self.view.rows[:2]])
+
     def test_a_gap_is_filled_not_opened(self):
         self.click(None).assert_not_called()
         self.calendar.on_gap.assert_called_once_with(at(11), at(12))
@@ -227,3 +269,79 @@ class StoreSegmentsTest(unittest.TestCase):
         store.add_segment("IN-1", "IN-1", at(23), at(23) + 2 * 3600)
         self.assertEqual([(at(23), at(23) + 3600)], [(s[2], s[3]) for s in store.segments(DAY)])
         self.assertEqual(1, len(store.segments("2026-10-20")))
+
+
+def line(key, duration, tracked="", **kwargs):
+    return dialogs.OverviewLine(key, key, tracked, key, False, duration, "", **kwargs)
+
+
+def new_line(item, duration):
+    return dialogs.OverviewLine(item.key, item.label, "", item.key, False, duration, "")
+
+
+class CalendarEditTest(unittest.TestCase):
+    """Removing a block or moving it to another ticket, as the lines in the list see it."""
+
+    def test_removing_a_block_takes_its_time_off_and_drops_the_period(self):
+        block = tracked("IN-1", at(13), at(13, 30))
+        lines = dialogs.take_out([line("IN-1", "1:45", "1:40")], block, [tracked("IN-1", at(9), at(10, 10))])
+        self.assertEqual(("1:15", "1:10", ((at(13), at(13, 30)),), False), (lines[0].duration, lines[0].tracked, lines[0].dropped, lines[0].removed))
+
+    def test_removing_the_last_block_of_a_ticket_removes_its_line(self):
+        lines = dialogs.take_out([line("IN-2", "0:15", "0:05")], tracked("IN-2", at(11), at(11, 5)), [])
+        self.assertTrue(lines[0].removed)
+        self.assertEqual("0:00", lines[0].duration)
+
+    def test_removing_a_block_you_just_added_forgets_it(self):
+        added = Block(at(12), at(12, 45), "IN-9", "IN-9", TRACKED, pending=True)
+        lines = dialogs.take_out([line("IN-9", "0:45", periods=((at(12), at(12, 45)),))], added, [])
+        self.assertEqual([], lines)  # nothing tracked for it: the line goes completely
+
+    def test_moving_time_to_a_ticket_in_the_list_adds_it_there(self):
+        lines, target = dialogs.put_in([line("IN-1", "1:00"), line("IN-2", "0:15")], dialogs.PickItem("IN-2", "IN-2", ""), 1800, (at(13), at(13, 30)), new_line)
+        self.assertEqual("IN-2", target.issue_key)
+        self.assertEqual(("0:45", ((at(13), at(13, 30)),)), (lines[1].duration, lines[1].periods))
+
+    def test_adding_time_to_a_removed_line_brings_it_back(self):
+        removed = line("IN-2", "0:00", "0:05", removed=True, dropped=((at(11), at(11, 5)),))
+        lines, _ = dialogs.put_in([removed], dialogs.PickItem("IN-2", "IN-2", ""), 3600, (at(13), at(14)), new_line)
+        self.assertEqual(1, len(lines))
+        self.assertEqual(("1:00", False, ((at(13), at(14)),), ((at(11), at(11, 5)),)),
+                         (lines[0].duration, lines[0].removed, lines[0].periods, lines[0].dropped))
+
+    def test_moving_time_to_a_new_ticket_makes_a_line(self):
+        lines, _ = dialogs.put_in([line("IN-1", "1:00")], dialogs.PickItem("IN-9", "IN-9 · Overleg", ""), 1800, (at(13), at(13, 30)), new_line)
+        self.assertEqual(("IN-9", "0:30", ((at(13), at(13, 30)),)), (lines[1].issue_key, lines[1].duration, lines[1].periods))
+
+
+class DiscardPeriodTest(unittest.TestCase):
+    def test_only_unsent_time_of_that_ticket_in_that_period_goes(self):
+        store = Store(":memory:")
+        store.add_segment("IN-1", "IN-1", at(9), at(9, 30))
+        store.add_segment("IN-1", "IN-1", at(9, 30), at(10))
+        store.add_segment("IN-1", "IN-1", at(11), at(12))
+        store.add_segment("IN-2", "IN-2", at(10), at(11))
+        self.assertEqual(2, store.discard_period(DAY, "IN-1", at(9), at(10)))  # one block in the calendar, two pieces
+        self.assertEqual(
+            [("IN-2", at(10), at(11), False), ("IN-1", at(11), at(12), False)],
+            [(key, start, end, sent) for key, _, start, end, sent in store.segments_with_state(DAY)],
+        )
+
+
+class SnapTest(unittest.TestCase):
+    """Times you type are whole minutes, tracked time isn't: seconds of overlap at the edges are no overlap."""
+
+    def setUp(self):
+        self.before = tracked("IN-1", at(9, 47), at(10) + 41)  # shows as 09:47–10:00
+        self.after = tracked("IN-2", at(12, 1) - 20, at(12, 34))  # shows as 12:01–12:34
+
+    def test_a_gap_typed_in_whole_minutes_fits(self):
+        start, end = snap([self.before, self.after], at(10), at(12, 1))
+        self.assertEqual((at(10) + 41, at(12, 1) - 20), (start, end))
+        self.assertEqual([], overlaps([self.before, self.after], start, end))
+
+    def test_a_real_overlap_stays(self):
+        start, end = snap([self.before, self.after], at(10), at(21))
+        self.assertEqual([self.after], overlaps([self.before, self.after], start, end))
+        start, end = snap([self.before], at(9, 50), at(11))
+        self.assertEqual(at(9, 50), start)

@@ -202,7 +202,8 @@ The switch above the lines shows your day as a timeline instead. The overview op
 - **Gaps**: 10 minutes or more between your first and last block with nothing tracked and nothing in Tempo. Click one to fill the field at the top with its start time and length, then pick a ticket.
 - **Added, not saved yet**: a block with a dashed border.
 - **Now**: on today, an orange dot marks the current time.
-- **Open in Jira**: click a ticket's block to open it in your browser. In the List view, the ↗ button next to a ticket does the same.
+- **Change or remove**: click a blue block (tracked, not sent yet) for a menu. *Change ticket…* moves that period to another ticket or fixed option, *Remove* takes it out of the day and leaves a gap. The lines in the List view follow: the time comes off one line and goes onto the other. Like the rest of the overview, nothing is stored until *Save* or *Send*, and *Cancel* drops it. Time that is already in Tempo can't be changed here.
+- **Open in Jira**: click a block that is already in Tempo to open its ticket in your browser; blue blocks have *Open in Jira* in their menu. In the List view, the ↗ button next to a ticket does the same.
 
 ### The menu
 

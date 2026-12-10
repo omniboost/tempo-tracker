@@ -83,6 +83,11 @@ def clock_today(value: str, now: float) -> float:
     return datetime.fromtimestamp(now).replace(hour=hours, minute=minutes, second=0, microsecond=0).timestamp()
 
 
+def _within(start: float, end: float, periods) -> bool:
+    """Whether [start, end] lies inside one of `periods` (a stored piece of a block from the calendar)."""
+    return any(start >= a - 0.5 and end <= b + 0.5 for a, b in periods)
+
+
 @dataclass
 class _Line:
     issue_key: str
@@ -997,10 +1002,18 @@ class TempoTrackerApp(rumps.App):
             intro = " · ".join(notes) + ("\n" + booked_text if booked_text else "")
             # A fixed option ('@Support Work') opens the Jira key you set for it in the list.
             jira_keys = {line.issue_key: line.target_key for line in lines if line.target_key_editable}
-            blocks = merge(
-                [Block(start, end, key, label, TRACKED, jira_key=jira_keys.get(key, "")) for key, label, start, end in self.store.segments(day)]
-                + tempo_blocks
-            ) + [
+            # Periods you removed or moved in the calendar stay away when the window opens again (after 'Back').
+            dropped = {(line.issue_key, tuple(period)) for line in lines for period in line.dropped}
+            blocks = [
+                block for block in merge(
+                    [
+                        Block(start, end, key, label, TRACKED, jira_key=jira_keys.get(key, ""), sent=sent)
+                        for key, label, start, end, sent in self.store.segments_with_state(day)
+                    ]
+                    + tempo_blocks
+                )
+                if not (block.editable and (block.key, (block.start, block.end)) in dropped)
+            ] + [
                 Block(start, end, line.issue_key, line.label, TRACKED, pending=True, jira_key=line.target_key)
                 for line in lines for start, end in line.periods
             ]
@@ -1013,8 +1026,8 @@ class TempoTrackerApp(rumps.App):
             )
             if action is None:
                 return
-            # Filled gaps count as tracked time; they are only stored on Save or after 'Send'.
-            filled_tracked, filled_first, filled_auto = self._with_filled_gaps(lines, tracked, first_started, auto)
+            # Filled gaps and calendar changes count; they are only stored on Save or after 'Send'.
+            filled_tracked, filled_first, filled_auto = self._with_filled_gaps(day, lines, tracked, first_started, auto)
             try:
                 parsed = self._parse_lines(lines, filled_first, filled_tracked, require_keys=action == "send", auto=filled_auto)
             except ValueError as error:
@@ -1022,11 +1035,15 @@ class TempoTrackerApp(rumps.App):
                 continue
             self._remember_fixed_keys(parsed)
             if action == "save":
-                self._store_filled_gaps(lines)
+                self._store_filled_gaps(day, lines)
                 self._save_drafts(day, parsed)
                 return
             pending = {line.issue_key: list(line.periods) for line in lines if line.periods and not line.removed}
-            result = self._send(day, parsed, before_send=lambda: self._store_filled_gaps(lines), booked=booked, pending=pending)
+            dropped_periods = {line.issue_key: list(line.dropped) for line in lines if line.dropped}
+            result = self._send(
+                day, parsed, before_send=lambda: self._store_filled_gaps(day, lines), booked=booked, pending=pending,
+                dropped=dropped_periods,
+            )
             if result == "back":
                 continue
             return
@@ -1040,21 +1057,32 @@ class TempoTrackerApp(rumps.App):
         placeholder = from_commits.get(item.key) or default_description(item.key, label)
         return OverviewLine(item.key, label, "", item.key, False, duration, "", placeholder)
 
-    def _with_filled_gaps(self, lines: list[OverviewLine], tracked: dict, first_started: dict, auto: dict) -> tuple[dict, dict, dict]:
-        """Tracked time, start time and rounded time per ticket, including the filled gaps (calculation only)."""
+    def _with_filled_gaps(
+        self, day: str, lines: list[OverviewLine], tracked: dict, first_started: dict, auto: dict
+    ) -> tuple[dict, dict, dict]:
+        """Tracked time, start time and rounded time per ticket, with the filled gaps and without the periods
+        you removed or moved in the calendar (calculation only)."""
         tracked, first_started, auto = dict(tracked), dict(first_started), dict(auto)
         for line in lines:
-            if line.removed or not line.periods:
+            if line.removed or not (line.periods or line.dropped):
                 continue
             key = line.issue_key
-            tracked[key] = tracked.get(key, 0) + int(sum(end - start for start, end in line.periods))
-            first_started[key] = min([start for start, _ in line.periods] + ([first_started[key]] if first_started.get(key) else []))
+            dropped = [tuple(period) for period in line.dropped]
+            tracked[key] = max(
+                0, tracked.get(key, 0) + int(sum(end - start for start, end in line.periods) - sum(end - start for start, end in dropped))
+            )
+            starts = [start for start, end in self.store.unsent_segments(day, key) if not _within(start, end, dropped)]
+            starts += [start for start, _ in line.periods]
+            first_started[key] = min(starts) if starts else first_started.get(key)
             auto[key] = round_seconds(tracked[key], self.config.round_minutes)
         return tracked, first_started, auto
 
-    def _store_filled_gaps(self, lines: list[OverviewLine]) -> None:
-        """Store the gaps you filled in the day overview as tracked time."""
+    def _store_filled_gaps(self, day: str, lines: list[OverviewLine]) -> None:
+        """Store what you changed in the calendar: removed or moved periods are discarded, filled gaps become tracked time."""
         for line in lines:
+            for start, end in line.dropped:
+                count = self.store.discard_period(day, line.issue_key, start, end)
+                log.info("Removed %s of %s from the day (%d piece(s))", format_duration(int(end - start)), line.issue_key, count)
             if line.removed:
                 continue
             for start, end in line.periods:
@@ -1230,12 +1258,14 @@ class TempoTrackerApp(rumps.App):
     def _send(
         self, day: str, lines: list[_Line], before_send: Callable[[], None] | None = None,
         booked: list[tuple[float, float]] = (), pending: dict[str, list[tuple[float, float]]] | None = None,
+        dropped: dict[str, list[tuple[float, float]]] | None = None,
     ) -> str:
         """Sends line by line; failed lines stay a draft. Returns 'sent', 'back' or 'failed'.
 
         `before_send` runs after you confirm, right before sending (e.g. to store filled gaps). With the setting
         'period', every tracked period becomes its own worklog; `booked` (what is already in Tempo) is subtracted
-        from it. `pending` are filled gaps that before_send stores; they already count in the question.
+        from it. `pending` are filled gaps that before_send stores, `dropped` the periods it discards; they already
+        count in the question.
         """
         to_send = [line for line in lines if line.seconds > 0]
         to_discard = [line for line in lines if line.seconds == 0]
@@ -1244,8 +1274,11 @@ class TempoTrackerApp(rumps.App):
             return "sent"
         per_period = self.config.worklog_split == "period"
         # A first split for the question; again after before_send (filled gaps), for the actual sending.
-        pending = pending or {}
-        counts = {line.issue_key: len(self._parts(day, line, booked, pending.get(line.issue_key, []))) for line in to_send}
+        pending, dropped = pending or {}, dropped or {}
+        counts = {
+            line.issue_key: len(self._parts(day, line, booked, pending.get(line.issue_key, []), dropped.get(line.issue_key, [])))
+            for line in to_send
+        }
         worklog_count = sum(counts.values())
         summary = "\n".join(
             f"• {line.target_key}  {format_duration(line.seconds)}  {line.label}"
@@ -1330,14 +1363,17 @@ class TempoTrackerApp(rumps.App):
         return "sent"
 
     def _parts(
-        self, day: str, line: _Line, booked: list[tuple[float, float]], extra: list[tuple[float, float]] = ()
+        self, day: str, line: _Line, booked: list[tuple[float, float]], extra: list[tuple[float, float]] = (),
+        without: list[tuple[float, float]] = (),
     ) -> list[tuple[str, int]]:
         """Worklogs for one line: (start time 'HH:MM:SS', seconds). One per ticket, or one per tracked period.
 
-        `extra`: periods that aren't stored yet but do count (filled gaps, for the question beforehand).
+        `extra`: periods that aren't stored yet but do count (filled gaps, for the question beforehand);
+        `without`: periods that aren't discarded yet but don't count anymore (removed in the calendar).
         """
         if self.config.worklog_split == "period":
-            periods = split(self.store.unsent_segments(day, line.issue_key) + list(extra), list(booked), line.seconds)
+            stored = [(start, end) for start, end in self.store.unsent_segments(day, line.issue_key) if not _within(start, end, without)]
+            periods = split(stored + list(extra), list(booked), line.seconds)
             if periods:
                 return [(datetime.fromtimestamp(start).strftime("%H:%M:%S"), seconds) for start, seconds in periods]
         start = datetime.fromtimestamp(line.first_started_at).strftime("%H:%M:%S") if line.first_started_at else "09:00:00"

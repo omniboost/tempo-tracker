@@ -24,6 +24,12 @@ class Block:
     lane: str  # TRACKED or TEMPO: still to send or already in Tempo
     pending: bool = False  # just added in the day overview, not saved yet
     jira_key: str = ""  # the Jira key of a fixed option ('@Standup' -> 'IN-50'); empty for a ticket, whose key is `key`
+    sent: bool = False  # tracked time that is already sent (it is in Tempo now)
+
+    @property
+    def editable(self) -> bool:
+        """Tracked time that isn't sent yet: you can still move it to another ticket or remove it."""
+        return self.lane == TRACKED and not self.sent
 
     @property
     def link_key(self) -> str:
@@ -36,7 +42,7 @@ def merge(blocks: list[Block]) -> list[Block]:
     merged: list[Block] = []
     for block in sorted(blocks, key=lambda b: ((TRACKED, TEMPO).index(b.lane), b.start)):
         last = merged[-1] if merged else None
-        if last and last.lane == block.lane and last.key == block.key and block.start - last.end < MERGE_GAP:
+        if last and last.lane == block.lane and last.key == block.key and last.sent == block.sent and block.start - last.end < MERGE_GAP:
             merged[-1] = replace(last, end=max(last.end, block.end))
         else:
             merged.append(block)
@@ -75,6 +81,22 @@ def free_start(day: str, blocks: list[Block], seconds: int) -> float:
 def overlaps(blocks: list[Block], start: float, end: float) -> list[Block]:
     """Blocks that fall (partly) in the period from `start` to `end`."""
     return [b for b in sorted(blocks, key=lambda b: b.start) if b.start < end and start < b.end]
+
+
+SNAP_SECONDS = 60  # times you type are whole minutes; tracked time isn't
+
+
+def snap(blocks: list[Block], start: float, end: float, slack: int = SNAP_SECONDS) -> tuple[float, float]:
+    """Trims a period you typed to the blocks around it when it overlaps them by less than `slack`.
+
+    A gap shown as 10:00–12:01 can run from 10:00:41; typing 10:00 then is no overlap, it means "from there".
+    """
+    for block in sorted(blocks, key=lambda b: b.start):
+        if block.start <= start < block.end <= start + slack:
+            start = block.end
+        if end - slack <= block.start < end <= block.end:
+            end = block.start
+    return start, end
 
 
 def split(periods: list[tuple[float, float]], booked: list[tuple[float, float]], seconds: int) -> list[tuple[float, int]]:

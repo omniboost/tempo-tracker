@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from tempo_tracker import app as app_module
+from tempo_tracker import dialogs
 from tempo_tracker.config import Config
 from tempo_tracker.dialogs import PickItem
 from tempo_tracker.jira import Issue
@@ -402,6 +403,108 @@ class OverviewFlowTest(unittest.TestCase):
         self.assertIn("One worklog per tracked period", question.args[1])
         self.assertEqual([], self.app.store.unsent_rows(DAY))
         self.assertEqual(sum(seconds for _, _, seconds in created), self.app.store.sent_seconds(DAY))
+
+    def calendar_edit(self, start, end, key="IN-1", move_to=None):
+        """Like a click on a block in the Calendar view: remove it, or move it to `move_to` (a PickItem)."""
+        def edit(lines, blocks):
+            block = next(b for b in blocks if b.key == key and b.start == start and b.end == end)
+            remaining = [b for b in blocks if b != block]
+            current = dialogs.take_out(lines, block, remaining)
+            if move_to is not None:
+                current, _ = dialogs.put_in(current, move_to, int(end - start), (start, end), lambda item, d: self.app._new_line(item, d, {}))
+            lines[:] = current
+        return edit
+
+    def test_a_block_removed_in_the_calendar_is_discarded_on_save(self):
+        self.app.store.add_segment("IN-1", "IN-1 · Kassa koppelen", at(13), at(13, 30))
+
+        def fake_overview(title, text, lines, **kwargs):
+            self.calendar_edit(at(13), at(13, 30))(lines, kwargs["blocks"])
+            return "save", lines
+
+        with mock.patch.object(app_module.dialogs, "overview", side_effect=fake_overview):
+            self.app._overview(DAY, False)
+        self.assertNotIn(("IN-1", "IN-1 · Kassa koppelen", at(13), at(13, 30)), self.app.store.segments(DAY))
+        self.assertIn(("IN-1", "IN-1 · Kassa koppelen", at(9), at(10, 10)), self.app.store.segments(DAY))
+        row = next(r for r in app_module.build_overview(self.app.store, self.app.config, DAY) if r.issue_key == "IN-1")
+        self.assertEqual((70 * 60, 75 * 60), (row.tracked_seconds, row.seconds))
+        self.assertEqual({}, dict(self.app.store.drafts(DAY)))  # nothing edited by hand: tracked time stays leading
+
+    def test_a_block_moved_in_the_calendar_is_sent_on_its_new_ticket(self):
+        self.app.config.worklog_split = "period"
+        self.app.store.add_segment("IN-1", "IN-1 · Kassa koppelen", at(13), at(13, 30))
+        edit = self.calendar_edit(at(13), at(13, 30), move_to=PickItem("IN-9", "IN-9 · Overleg", "assigned"))
+        calls = []
+
+        def fake_overview(title, text, lines, **kwargs):
+            calls.append(kwargs["blocks"])
+            if len(calls) > 1:
+                return None, lines
+            edit(lines, kwargs["blocks"])
+            lines[1].target_key = "IN-100"
+            return "send", lines
+
+        with mock.patch.object(app_module.dialogs, "overview", side_effect=fake_overview), \
+             mock.patch.object(app_module.dialogs, "choose", return_value=0) as chosen, \
+             mock.patch.object(app_module.dialogs, "message"):
+            self.app._overview(DAY, False)
+        created = [(c.args[0], c.args[3], c.args[4]) for c in self.tempo.create_worklog.call_args_list]
+        self.assertEqual(
+            [("101", "09:00:00", 75 * 60), ("200", "10:10:00", 45 * 60), ("102", "11:00:00", 15 * 60), ("900", "13:00:00", 30 * 60)],
+            created,
+        )
+        self.assertIn("Send 4 worklogs", chosen.call_args.args[0])
+        self.assertEqual([], self.app.store.unsent_rows(DAY))
+        self.assertIn(("IN-9", "IN-9 · Overleg", at(13), at(13, 30)), self.app.store.segments(DAY))
+
+    def test_a_removed_block_stays_away_after_back_and_returns_on_cancel(self):
+        self.app.store.add_segment("IN-1", "IN-1 · Kassa koppelen", at(13), at(13, 30))
+        calls = []
+
+        def fake_overview(title, text, lines, **kwargs):
+            calls.append([(b.key, b.start) for b in kwargs["blocks"]])
+            if len(calls) == 1:
+                self.calendar_edit(at(13), at(13, 30))(lines, kwargs["blocks"])
+                lines[1].target_key = "IN-100"
+                return "send", lines
+            return None, lines
+
+        with mock.patch.object(app_module.dialogs, "overview", side_effect=fake_overview), \
+             mock.patch.object(app_module.dialogs, "choose", return_value=1):  # 'Back'
+            self.app._overview(DAY, False)
+        self.assertIn(("IN-1", at(13)), calls[0])
+        self.assertNotIn(("IN-1", at(13)), calls[1])
+        self.assertIn(("IN-1", "IN-1 · Kassa koppelen", at(13), at(13, 30)), self.app.store.segments(DAY))  # Cancel: nothing stored
+        self.tempo.create_worklog.assert_not_called()
+
+    def test_time_added_to_a_ticket_whose_blocks_you_removed_is_saved(self):
+        def fake_overview(title, text, lines, **kwargs):
+            self.calendar_edit(at(10, 10), at(10, 50), key="@Meetings")(lines, kwargs["blocks"])  # its only block
+            item = PickItem("@Meetings", "Meetings", "fixed")
+            new_line = lambda item, d: self.app._new_line(item, d, {})
+            current, _ = dialogs.put_in(lines, item, 3600, (at(12), at(13)), new_line)
+            current, _ = dialogs.put_in(current, PickItem("IN-9", "IN-9 · Overleg", "assigned"), 3600, (at(13), at(14)), new_line)
+            lines[:] = current
+            return "save", lines
+
+        with mock.patch.object(app_module.dialogs, "overview", side_effect=fake_overview):
+            self.app._overview(DAY, False)
+        segments = self.app.store.segments(DAY)
+        self.assertIn(("@Meetings", "Meetings", at(12), at(13)), segments)
+        self.assertIn(("IN-9", "IN-9 · Overleg", at(13), at(14)), segments)
+        self.assertNotIn(("@Meetings", "Meetings", at(10, 10), at(10, 50)), segments)
+
+    def test_sent_time_is_not_editable_in_the_calendar(self):
+        self.app.store.record_worklog(DAY, "IN-2", 300, "", "w-x")
+        seen = {}
+
+        def fake_overview(title, text, lines, **kwargs):
+            seen.update({b.key: b.editable for b in kwargs["blocks"]})
+            return None, lines
+
+        with mock.patch.object(app_module.dialogs, "overview", side_effect=fake_overview):
+            self.app._overview(DAY, False)
+        self.assertEqual({"IN-1": True, "@Meetings": True, "IN-2": False}, seen)
 
     def test_per_ticket_stays_one_worklog_per_ticket(self):
         self.app.store.add_segment("IN-1", "IN-1 · Kassa koppelen", at(13), at(13, 30))

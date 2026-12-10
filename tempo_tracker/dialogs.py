@@ -27,6 +27,7 @@ from AppKit import (
     NSControlSizeLarge,
     NSNoBorder,
     NSFont,
+    NSInsetRect,
     NSMakeRect,
     NSScrollView,
     NSSearchField,
@@ -633,6 +634,7 @@ class OverviewLine:
     removed: bool = False
     auto_duration: str = ""  # getrackte tijd als jij de tijd hebt aangepast; leeg = niet aangepast
     periods: tuple = ()  # gaps you filled with this line: ((start, end), ...); the app stores them as tracked time
+    dropped: tuple = ()  # tracked periods you removed or moved to another ticket in the calendar; the app discards them
 
 
 class _RowRemover(NSObject):
@@ -779,6 +781,7 @@ def overview(
         search.setIdentifier_("quick-add")
         search.setDelegate_(adder)
         add_duration = _field("", NSMakeRect(0, 0, 70, 28), "0:30")
+        add_duration.setToolTip_("How long: a duration like 0:30, 45m or 1h, not an end time.")
         add_duration.setAlignment_(2)
         add_duration.setFont_(ui.digits(14, ui.MEDIUM))
         ui.constrain(add_duration, width=70, height=28)
@@ -794,7 +797,8 @@ def overview(
         add_button = NSButton.buttonWithTitle_target_action_("Add", adder, "add:")
         add_button.setControlSize_(NSControlSizeLarge)
         start_label = ui.label("at", 13, color=ui.SECONDARY_TEXT) if add_start is not None else None
-        card.add(ui.row(search, start_label, add_start, add_duration, add_button, spacing=8), full_width=True, after=4)
+        for_label = ui.label("for", 13, color=ui.SECONDARY_TEXT) if add_start is not None else None
+        card.add(ui.row(search, start_label, add_start, for_label, add_duration, add_button, spacing=8), full_width=True, after=4)
 
         suggestions = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, card.inner, SUGGESTION_ROWS * 30))
         suggestions.setHasVerticalScroller_(True)
@@ -966,12 +970,13 @@ def overview(
             if _clock_day(end - 1) != day:
                 say("That runs past midnight. Pick an earlier start or a shorter time.", warning=True)
                 return None
+            start, end = timeline.snap(known_blocks(), start, end)
             clash = timeline.overlaps(known_blocks(), start, end)
             if clash:
                 other = clash[0]
                 say(
-                    f"{_clock(start)}–{_clock(end)} overlaps {_block_title(other)} ({_clock(other.start)}–{_clock(other.end)}). "
-                    "Pick a free time, or change that line first.",
+                    f"{_clock(start)}–{_clock(end)} ({_hm(seconds)} from {_clock(start)}) overlaps {_block_title(other)} "
+                    f"({_clock(other.start)}–{_clock(other.end)}). Pick a free time or a shorter duration.",
                     warning=True,
                 )
                 return None
@@ -1002,18 +1007,7 @@ def overview(
                 NSBeep()
                 card.panel.makeFirstResponder_(add_start)
                 return
-            current = collect()
-            existing = next((n for n, l in enumerate(current) if l.issue_key == item.key and not l.removed), None)
-            if existing is None:
-                line = new_line(item, _hm(seconds))
-                current.append(replace(line, periods=(period,) if period else ()))
-            else:
-                line = current[existing]
-                try:
-                    before = parse_duration(line.duration)
-                except ValueError:
-                    before = 0
-                current[existing] = replace(line, duration=_hm(before + seconds), periods=line.periods + ((period,) if period else ()))
+            current, line = put_in(collect(), item, seconds, period, new_line)
             lines[:] = current
             build_rows()
             if period and calendar is not None:
@@ -1032,9 +1026,51 @@ def overview(
             _fit(card)
             card.panel.makeFirstResponder_(search)
 
+        def edit_block(block: timeline.Block, point) -> None:
+            """A click on tracked time that isn't sent yet: change its ticket, remove it, or open it in Jira."""
+            if not any(l.issue_key == block.key for l in collect()):
+                if calendar.view.can_open(block):
+                    open_issue(jira_site, block.link_key)
+                return
+            choice = _block_menu(block, calendar.view, point, calendar.view.can_open(block))
+            if choice == "open":
+                open_issue(jira_site, block.link_key)
+            elif choice == "remove":
+                remove_block(block)
+            elif choice == "change":
+                change_block(block)
+
+        def remove_block(block: timeline.Block) -> None:
+            calendar.remove_block(block)
+            lines[:] = take_out(collect(), block, calendar.view.blocks)
+            after_calendar_edit(f"Removed {_block_title(block)} at {_clock(block.start)}–{_clock(block.end)}. Save or send to keep it.")
+
+        def change_block(block: timeline.Block) -> None:
+            item, _ = pick(
+                "Change the ticket",
+                f"{_block_title(block)}, {_block_period(block)}, moves to the ticket you pick. Nothing is sent yet.",
+                list(items), remote=remote,
+            )
+            if item is None or item.key == block.key:
+                return
+            calendar.remove_block(block)
+            current, line = put_in(take_out(collect(), block, calendar.view.blocks), item, int(block.end - block.start), (block.start, block.end), new_line)
+            lines[:] = current
+            calendar.add_block(
+                timeline.Block(block.start, block.end, item.key, item.label, timeline.TRACKED, pending=True, jira_key=line.target_key)
+            )
+            after_calendar_edit(f"{_clock(block.start)}–{_clock(block.end)} moved to {item.label}. Save or send to keep it.")
+
+        def after_calendar_edit(text: str) -> None:
+            build_rows()
+            say(text)
+            suggest_start()
+            _fit(card)
+
         adder.on_choose, adder.on_text, adder.on_extra, adder.on_pick = add_time, show_suggestions, suggest_start, show_suggestions
         if calendar is not None:
             calendar.on_gap = fill_gap
+            calendar.on_block = edit_block
         suggest_start()
 
     card.buttons(
@@ -1048,6 +1084,111 @@ def overview(
     button = card.run()
     edited = collect()
     return {SEND: "send", SAVE: "save"}.get(button), edited
+
+
+def _seconds(text: str) -> int:
+    try:
+        return parse_duration(text)
+    except ValueError:
+        return 0
+
+
+def put_in(
+    lines: list[OverviewLine], item: PickItem, seconds: int, period: tuple[float, float] | None,
+    new_line: Callable[[PickItem, str], OverviewLine],
+) -> tuple[list[OverviewLine], OverviewLine]:
+    """Adds time to a ticket: to its line if it has one, otherwise to a new line. Returns (lines, that line).
+
+    A removed line of that ticket comes back with only this time: one line per ticket, because on Save a removed
+    line discards all unsent time of its ticket, and that would take the added time with it.
+    """
+    lines = list(lines)
+    added = (period,) if period else ()
+    existing = next((n for n, l in enumerate(lines) if l.issue_key == item.key), None)
+    if existing is None:
+        line = replace(new_line(item, _hm(seconds)), periods=added)
+        lines.append(line)
+    else:
+        line = lines[existing]
+        before = 0 if line.removed else _seconds(line.duration)
+        lines[existing] = replace(line, duration=_hm(before + seconds), periods=line.periods + added, removed=False)
+    return lines, line
+
+
+def take_out(lines: list[OverviewLine], block: timeline.Block, remaining: list[timeline.Block]) -> list[OverviewLine]:
+    """Takes a block from the calendar out of its line: the time comes off, the period is dropped.
+
+    `remaining` are the blocks still in the calendar. Without any time of this ticket left there, the line is
+    removed; a line you only added in this window disappears completely.
+    """
+    lines, seconds, period = list(lines), int(block.end - block.start), (block.start, block.end)
+    n = next((n for n, l in enumerate(lines) if l.issue_key == block.key), None)
+    if n is None:
+        return lines
+    line = lines[n]
+    if block.pending:  # added in this window: it isn't stored, so just forget it
+        line = replace(line, periods=tuple(p for p in line.periods if tuple(p) != period))
+    else:
+        tracked = _hm(max(0, _seconds(line.tracked) - seconds)) if line.tracked else line.tracked
+        line = replace(line, dropped=line.dropped + (period,), tracked=tracked)
+    line = replace(line, duration=_hm(max(0, _seconds(line.duration) - seconds)))
+    if not any(b.key == block.key and b.editable for b in remaining):
+        if not line.tracked and not line.dropped and not line.periods:
+            del lines[n]
+            return lines
+        line = replace(line, removed=True, duration="0:00")
+    lines[n] = line
+    return lines
+
+
+class _BlockMenu(NSObject):
+    """Holds the choice from the menu on a block in the calendar.
+
+    The overview runs modal (runModalForWindow_): AppKit only sends a menu action to a target outside that
+    window when the target works when modal. As a second way, the menu delegate remembers the highlighted item.
+    """
+
+    def init(self):
+        self = objc.super(_BlockMenu, self).init()
+        if self is None:
+            return None
+        self.choice, self.highlighted = None, None
+        return self
+
+    @objc.typedSelector(b"Z@:")  # a real BOOL; without it PyObjC returns an object and AppKit reads NO
+    def worksWhenModal(self):
+        return True
+
+    def choose_(self, item):
+        self.choice = item.representedObject()
+
+    def menu_willHighlightItem_(self, menu, item):
+        self.highlighted = item.representedObject() if item is not None else None
+
+
+def _block_menu(block: timeline.Block, view, point, can_open: bool) -> str | None:
+    """Menu at the click: 'change', 'remove', 'open' or None."""
+    from AppKit import NSMenu, NSMenuItem
+
+    handler = _BlockMenu.alloc().init()
+    menu = NSMenu.alloc().initWithTitle_("")
+    menu.setAutoenablesItems_(False)
+    header = menu.addItemWithTitle_action_keyEquivalent_(f"{_block_title(block)}  ·  {_block_period(block)}", None, "")
+    header.setEnabled_(False)
+    menu.addItem_(NSMenuItem.separatorItem())
+    entries = [("Change ticket…", "change", "arrow.left.arrow.right"), ("Remove", "remove", "trash")]
+    if can_open:
+        entries.append((f"Open {block.link_key} in Jira", "open", ui.LINK_SYMBOL))
+    for title, choice, symbol_name in entries:
+        item = menu.addItemWithTitle_action_keyEquivalent_(title, "choose:", "")
+        item.setTarget_(handler)
+        item.setRepresentedObject_(choice)
+        item.setImage_(ui.symbol_image(symbol_name, 13))
+    menu.setDelegate_(handler)
+    picked = menu.popUpMenuPositioningItem_atLocation_inView_(None, point, view)
+    if handler.choice is None and picked:
+        handler.choice = handler.highlighted
+    return str(handler.choice) if handler.choice else None
 
 
 def _overview_row(document, line, n, last, width, columns, x_positions, pick_ticket, pickers, jira_site=""):
@@ -1271,14 +1412,21 @@ _NOW_HEIGHT = 22
 
 
 class _Calendar:
-    """The Calendar view in the day overview: updating blocks, and a click on a gap."""
+    """The Calendar view in the day overview: updating blocks, a click on a gap and on tracked time (`on_block`)."""
 
     def __init__(self, view, scroll, wrapper):
-        self.view, self.scroll, self.wrapper, self.on_gap = view, scroll, wrapper, None
+        self.view, self.scroll, self.wrapper, self.on_gap, self.on_block = view, scroll, wrapper, None, None
         view.owner = self
 
     def add_block(self, block: timeline.Block) -> None:
         self.view.set_blocks(self.view.blocks + [block])
+        self.fit()
+
+    def remove_block(self, block: timeline.Block) -> None:
+        blocks = list(self.view.blocks)
+        if block in blocks:
+            blocks.remove(block)
+        self.view.set_blocks(blocks)
         self.fit()
 
     def fit(self) -> None:
@@ -1339,8 +1487,13 @@ class _CalendarView(NSView):
             if _inside(point, self.card_rect(row)):
                 if block is None:
                     return f"{_clock(start)}–{_clock(end)}: nothing tracked. Click to fill it with a ticket."
-                state = "in Tempo" if block.lane == timeline.TEMPO else ("added, not saved yet" if block.pending else "to send")
-                hint = f"\nClick to open {block.link_key} in Jira" if self.can_open(block) else ""
+                state = "in Tempo" if block.lane == timeline.TEMPO else (
+                    "added, not saved yet" if block.pending else ("sent" if block.sent else "to send")
+                )
+                if self.editable(block):
+                    hint = "\nClick to change the ticket or remove it" + (f", or the key to open {block.link_key} in Jira" if self.can_open(block) else "")
+                else:
+                    hint = f"\nClick to open {block.link_key} in Jira" if self.can_open(block) else ""
                 return f"{_block_title(block)}\n{_block_period(block)} · {state}{hint}"
         return ""
 
@@ -1348,20 +1501,39 @@ class _CalendarView(NSView):
     def can_open(self, block: timeline.Block) -> bool:
         return issue_url(getattr(self, "site", ""), block.link_key) is not None
 
+    @objc.python_method
+    def editable(self, block: timeline.Block) -> bool:
+        """Only while the overview listens: tracked time that isn't sent yet."""
+        return block.editable and getattr(self, "owner", None) is not None and self.owner.on_block is not None
+
     def resetCursorRects(self):
         from AppKit import NSCursor
 
         for row in self.rows:
             block = row[2]
-            if block is None or self.can_open(block):
+            if block is None or self.editable(block) or self.can_open(block):
                 self.addCursorRect_cursor_(self.card_rect(row), NSCursor.pointingHandCursor())
+
+    @objc.python_method
+    def block_text(self, row):
+        """Layout of a block's first line: (name text, name rect, key text or None, key rect or None)."""
+        start, end, block, y, _ = row
+        solid = ui.TEMPO if block.lane == timeline.TEMPO else ui.ACCENT
+        box = self.card_rect(row)
+        inner_x, inner_w = box.origin.x + 12, box.size.width - 24
+        name, key = _name_and_key(_block_title(block), block.jira_key)
+        name_text = ui.name_text(name, 13, ui.MEDIUM)
+        key_text = ui.key_text(key, 13, ui.MEDIUM, solid, link=self.can_open(block)) if key else None
+        name_width, key_x = _name_then_key(name_text, key_text, inner_w - 70)
+        key_rect = NSMakeRect(inner_x + key_x, y + 7, key_text.size().width + 2, 17) if key_text is not None else None
+        return name_text, NSMakeRect(inner_x, y + 7, name_width, 17), key_text, key_rect
 
     def mouseDown_(self, event):
         self.click_at(self.convertPoint_fromView_(event.locationInWindow(), None))
 
     @objc.python_method
     def click_at(self, point) -> None:
-        """A gap: fill it with a ticket. A ticket: open it in Jira."""
+        """A gap: fill it with a ticket. Time that isn't sent: change or remove it. Otherwise: open it in Jira."""
         for row in self.rows:
             start, end, block, _, _ = row
             if not _inside(point, self.card_rect(row)):
@@ -1369,6 +1541,13 @@ class _CalendarView(NSView):
             if block is None:
                 if self.owner.on_gap:
                     self.owner.on_gap(start, end)
+            elif self.editable(block):
+                key_rect = self.block_text(row)[3]
+                on_key = key_rect is not None and _inside(point, NSInsetRect(key_rect, -4, -4))
+                if on_key and self.can_open(block):  # the key with ↗ opens Jira, like everywhere else
+                    open_issue(self.site, block.link_key)
+                else:
+                    self.owner.on_block(block, point)
             elif self.can_open(block):
                 open_issue(self.site, block.link_key)
             return
@@ -1420,13 +1599,10 @@ class _CalendarView(NSView):
         inner_x, inner_w = box.origin.x + 12, box.size.width - 24
         duration = _hm(int(end - start))
         _draw(duration, ui.digits(13, ui.MEDIUM), ui.PRIMARY_TEXT, NSMakeRect(inner_x + inner_w - 60, y + 7, 60, 16), right=True)
-        name, key = _name_and_key(_block_title(block), block.jira_key)
-        name_text = ui.name_text(name, 13, ui.MEDIUM)
-        key_text = ui.key_text(key, 13, ui.MEDIUM, solid, link=self.can_open(block)) if key else None
-        name_width, key_x = _name_then_key(name_text, key_text, inner_w - 70)
-        name_text.drawWithRect_options_(NSMakeRect(inner_x, y + 7, name_width, 17), 1 | 32)  # one line, truncated
+        name_text, name_rect, key_text, key_rect = self.block_text(row)
+        name_text.drawWithRect_options_(name_rect, 1 | 32)  # one line, truncated
         if key_text is not None:
-            key_text.drawWithRect_options_(NSMakeRect(inner_x + key_x, y + 7, key_text.size().width + 2, 17), 1)
+            key_text.drawWithRect_options_(key_rect, 1)
         detail = f"{_clock(start)}–{_clock(end)}" + ("  ·  in Tempo" if tempo else "") + ("  ·  not saved yet" if block.pending else "")
         _draw(detail, ui.digits(11), ui.SECONDARY_TEXT, NSMakeRect(inner_x, y + 27, inner_w, 14))
 

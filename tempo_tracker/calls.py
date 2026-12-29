@@ -20,6 +20,8 @@ SYSTEM_OBJECT = 1
 DEVICES = _fourcc("dev#")
 STREAMS = _fourcc("stm#")
 RUNNING_SOMEWHERE = _fourcc("gone")
+PROCESSES = _fourcc("prs#")
+PROCESS_RUNNING_INPUT = _fourcc("piri")
 SCOPE_GLOBAL = _fourcc("glob")
 SCOPE_INPUT = _fourcc("inpt")
 ELEMENT_MAIN = 0
@@ -50,23 +52,33 @@ def _size(object_id: int, selector: int, scope: int) -> int:
     return size.value
 
 
-def _input_devices() -> list[int]:
-    size = _size(SYSTEM_OBJECT, DEVICES, SCOPE_GLOBAL)
-    count = size // ctypes.sizeof(ctypes.c_uint32)
-    devices = (ctypes.c_uint32 * count)()
+def _object_ids(selector: int) -> list[int]:
+    size = _size(SYSTEM_OBJECT, selector, SCOPE_GLOBAL)
+    ids = (ctypes.c_uint32 * (size // ctypes.sizeof(ctypes.c_uint32)))()
     data_size = ctypes.c_uint32(size)
-    address = _Address(DEVICES, SCOPE_GLOBAL, ELEMENT_MAIN)
-    if _core_audio.AudioObjectGetPropertyData(SYSTEM_OBJECT, ctypes.byref(address), 0, None, ctypes.byref(data_size), devices) != 0:
+    address = _Address(selector, SCOPE_GLOBAL, ELEMENT_MAIN)
+    if _core_audio.AudioObjectGetPropertyData(SYSTEM_OBJECT, ctypes.byref(address), 0, None, ctypes.byref(data_size), ids) != 0:
         return []
-    return [device for device in devices if _size(device, STREAMS, SCOPE_INPUT) > 0]
+    return list(ids)[:data_size.value // ctypes.sizeof(ctypes.c_uint32)]
 
 
-def _running(device: int) -> bool:
-    running = ctypes.c_uint32(0)
-    data_size = ctypes.c_uint32(ctypes.sizeof(running))
-    address = _Address(RUNNING_SOMEWHERE, SCOPE_GLOBAL, ELEMENT_MAIN)
-    status = _core_audio.AudioObjectGetPropertyData(device, ctypes.byref(address), 0, None, ctypes.byref(data_size), ctypes.byref(running))
-    return status == 0 and running.value != 0
+def _flag(object_id: int, selector: int) -> bool:
+    value = ctypes.c_uint32(0)
+    data_size = ctypes.c_uint32(ctypes.sizeof(value))
+    address = _Address(selector, SCOPE_GLOBAL, ELEMENT_MAIN)
+    status = _core_audio.AudioObjectGetPropertyData(object_id, ctypes.byref(address), 0, None, ctypes.byref(data_size), ctypes.byref(value))
+    return status == 0 and value.value != 0
+
+
+def _microphone_in_use() -> bool:
+    """Per proces kijken, niet per apparaat: een audio-interface met in- en uitgangen (zoals een MOTU M2) staat ook
+    'aan' als er alleen geluid wordt afgespeeld. Zonder proceslijst (macOS vóór 14.2) blijft alleen het apparaat over.
+    """
+    processes = _object_ids(PROCESSES)
+    if processes:
+        return any(_flag(process, PROCESS_RUNNING_INPUT) for process in processes)
+    inputs = [device for device in _object_ids(DEVICES) if _size(device, STREAMS, SCOPE_INPUT) > 0]
+    return any(_flag(device, RUNNING_SOMEWHERE) for device in inputs)
 
 
 def in_call() -> bool:
@@ -74,7 +86,7 @@ def in_call() -> bool:
     if _core_audio is None:
         return False
     try:
-        return any(_running(device) for device in _input_devices())
+        return _microphone_in_use()
     except Exception:  # nooit de app laten vallen op een audiofout
         log.exception("Checking the microphone failed")
         return False
